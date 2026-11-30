@@ -233,6 +233,18 @@ def validate_definition(data: dict[str, Any]) -> dict[str, Any]:
             contract["required_files"] = required_files
         import artifact_quality
         artifact_quality.validate_rules(contract)
+        bindings = contract.get('artifact_bindings', [])
+        if bindings:
+            if not isinstance(bindings, list) or len(bindings) != len(set(
+                    item.get('artifact_id') for item in bindings if isinstance(item, dict))):
+                raise ValueError('产物 artifact_id 在节点内必须唯一')
+            paths = {item.get('relative') or item.get('path') if isinstance(item, dict) else item
+                     for item in contract.get('required_files', [])}
+            import artifact_validation
+            for item in bindings:
+                binding = artifact_validation.binding(item)
+                if binding['relative'] not in paths or (binding.get('producer_node_id', nid) != nid):
+                    raise ValueError('产物绑定必须引用本节点声明的文件')
         config["output_contract"] = contract
         for key in ("tools", "skills"):
             value = raw.get(key)

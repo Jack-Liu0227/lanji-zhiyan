@@ -134,6 +134,7 @@ AGENT_SYSTEM = """你叫「览籍智研」，首页身份是「智研管家」�
 BUILTIN_ASSISTANT_PROMPT_REVISION = "2026-11-28.1"
 BUILTIN_SKILL_DEFAULTS = {
     "research-steward": ("builtin-steward",),
+    "workflow-orchestration": ("builtin-steward",),
     "scheduled-feishu-draft": ("builtin-scheduler",),
     "scheduled-literature-matrix": ("builtin-literature-lead", "builtin-searcher", "builtin-extractor"),
     "scheduled-literature-review": ("builtin-literature-lead", "builtin-searcher", "builtin-paperwriting"),
@@ -403,12 +404,13 @@ TOOL_SPECS = [
              "model_id": {"type": "string", "description": "用户指定且已配置的 OpenAI 兼容翻译模型"}}, ["paper_id"]),
     _schema("notes_compose", "把一条精读笔记整理成带证据表的知识库笔记，可选写入 Obsidian。", {"note_id": {"type": "string"}, "vault": {"type": "string"}}, ["note_id"]),
     _schema("draft_write", "按已保存的谱系图生成证据底稿。章节、顺序和出处由程序固定，证据缺失时报待核。", {}),
-    _schema("draft_review", "以审稿人视角审查稿件，给出结论/评分/问题清单/证据缺口。", {"draft": {"type": "string"}}),
+    _schema("draft_review", "以审稿人视角审查稿件，给出结论/评分/问题清单/证据缺口。新自编排路径传 source_artifact 的 artifact_id/workflow_run_id/producer_node_id/expected_hash，精确读取冻结上游，不猜稿源。", {"draft": {"type": "string"}, "source_artifact": {"type": "object"}}),
     _schema("manuscript_translate_en", "把已验收中文正文译为学术英文并保存英文稿，供后续格式转换。",
             {"style": {"type": "string", "description": "英文稿件语体，可留空"}}, []),
     _schema("format_convert", "把稿件导出为 docx / doc / md / html / pdf，或把一份现成的 .tex 编成 PDF（format=tex）。用户说「转成 PDF」用 pdf；说「Word」用 docx（老版本 .doc 用 doc）；说「这份 tex 转 PDF」用 tex。template 决定 PDF 走哪套期刊模板：plain=本机通用（默认）、elsevier、ieee、revtex（APS）。cite_style 决定参考文献样式（中文稿默认 gbt7714），pdf 与 docx/html/md 都按它走：正文里的 {{C3}} 这类标记会自动变成正式引用，台账里的文献从 Zotero 取元数据。模板出处见 TEMPLATES 里的 repo（bamos/latex-templates、jsk-report-template/elsarticle-template 等公开库）。",
             {"format": {"type": "string", "enum": ["docx", "doc", "md", "html", "pdf", "tex"]},
-             "source": {"type": "string", "description": "源文件路径。tex 传 .tex；导出正文传 Markdown。留空时工作流优先用已交付上游稿。"},
+             "source": {"type": "string", "description": "源文件路径。tex 传 .tex；导出正文传 Markdown。留空时旧工作流按既有兼容规则找上游稿。"},
+             "source_artifact": {"type": "object", "description": "自编排冻结产物引用：workflow_run_id、artifact_id、producer_node_id、expected_hash；必须指向已交付版本，不能猜稿"},
              "template": {"type": "string", "enum": ["plain", "elsevier", "ieee", "revtex"],
                           "description": "PDF 排版模板：plain 本机通用 / elsevier / ieee / revtex(APS)；用户没指定就用 plain"},
              "cite_style": {"type": "string", "enum": ["gbt7714", "gbt7714-ay", "apa", "unsrt", "plain", "ieeetr", "elsarticle", "aps"],
@@ -437,15 +439,16 @@ TOOL_SPECS = [
     _schema("team_create", "为项目创建真实团队，首位专家担任负责人。管家对话中默认临时；仅用户明确要求长期保留时传 persistent=true。", {"project": {"type": "string"}, "name": {"type": "string"}, "purpose": {"type": "string"}, "persistent": {"type": "boolean"}, "assistant_ids": {"type": "array", "items": {"type": "string"}}}, ["name"]),
     _schema("team_manage", "读取或配置项目已有团队，复用 team_id 和 member_id。支持改名与职责、添加或修改成员、指定专业负责人。", {"project": {"type": "string"}, "action": {"type": "string", "enum": ["list", "update", "add_member", "update_member", "set_leader"]}, "team_id": {"type": "string"}, "member_id": {"type": "string"}, "name": {"type": "string"}, "description": {"type": "string"}, "prompt": {"type": "string"}, "assistant_id": {"type": "string"}, "model_id": {"type": "string"}, "reasoning": {"type": "string"}}, ["action"]),
     _schema("workflow_manage", "列出真实工作流模板与步骤，或把已有模板选择为项目工作流。", {"project": {"type": "string"}, "action": {"type": "string", "enum": ["list", "select"]}, "layout_id": {"type": "string"}}, ["action"]),
-    _schema("workflow_create", "创建并绑定项目 DAG 工作流；可提供 nodes/edges 自定义任务与依赖，或 steps 复用科研步骤。自编排节点的 output_contract.required_files 与 edges[].artifact 应按项目标准目录协同组织：文献检索清单放 文献库/（如 文献库/candidate_papers.csv），筛选与证据分析放 笔记/，正文草稿放 论文正文/，最终汇总/报告放 最终产物/（如 最终产物/literature_review.md），避免散落在根目录。传 auto_start=true 可启动，项目已有未完成运行时不会替换。", {"project": {"type": "string"}, "name": {"type": "string"}, "description": {"type": "string"}, "goal": {"type": "string"}, "auto_start": {"type": "boolean"}, "inputs": {"type": "array", "items": {"type": "object"}}, "nodes": {"type": "array", "items": {"type": "object"}}, "edges": {"type": "array", "items": {"type": "object"}}, "steps": {"type": "array", "items": {"type": "string", "enum": ["idea", "search", "download", "notes", "outline", "map", "write", "review", "entrans", "convert"]}}}, ["name"]),
-    _schema("plan", "预览项目工作流。请按目标提供 steps 和 depends_on；只有用户明确要求立即启动时才传 auto_start=true。", {
+    _schema("workflow_create", "保存并绑定项目 DAG 工作流；即使 auto_start=false 也会保存，不是预览。自编排先读取 workflow-orchestration，调用 plan(spec=..., auto_start=false) 核对提案，确认后将同一 spec 传入本工具。也可显式提供 nodes/edges 或兼容 steps。产物按目标组织在项目标准目录，避免散落在根目录。只有用户要求启动时才传 auto_start=true；不能替换已有未完成运行，不能绕过工具限制或人工核查。", {"project": {"type": "string"}, "name": {"type": "string"}, "description": {"type": "string"}, "goal": {"type": "string"}, "auto_start": {"type": "boolean"}, "inputs": {"type": "array", "items": {"type": "object"}}, "spec": {"type": "object", "description": "从 workflow-orchestration Skill 获得的完整自编排规格；模型提案不扩大工具或人工审批权限"}, "nodes": {"type": "array", "items": {"type": "object"}}, "edges": {"type": "array", "items": {"type": "object"}}, "steps": {"type": "array", "items": {"type": "string", "enum": ["idea", "search", "download", "notes", "outline", "map", "write", "review", "entrans", "convert"]}}}, ["name"]),
+    _schema("plan", "预览项目工作流。自编排先读取 workflow-orchestration，并用 platform(action='workflow.schema') 获取当前能力快照，再提交 spec；兼容旧 steps/depends_on。auto_start=false 不保存或启动；核对 unresolved 后经确认才用 workflow_create 保存。省略 spec 和显式步骤不会生成固定示例 DAG。只有用户明确要求保存并启动时才传 auto_start=true。", {
         "project": {"type": "string"},
-        "name": {"type": "string", "description": "工作流/计划名称，如“验证W5·串并混合六节点文档流”"},
+        "name": {"type": "string", "description": "本次目标对应的工作流/计划名称，不决定节点数或拓扑"},
         "goal": {"type": "string", "description": "本次计划的总体目标"},
+        "spec": {"type": "object", "description": "自编排 Skill 产生的版本化节点、产物合同与边提案；不按关键词套固定模板"},
         "auto_start": {"type": "boolean", "description": "是否保存并立即启动，默认只预览"},
         "steps": {
             "type": "array",
-            "description": "步骤列表；每个步骤指定 id, name, goal, assigned_agent, depends_on, inputs, outputs, acceptance；省略时返回固定六节点示例模板",
+            "description": "兼容旧计划的显式步骤列表，可指定 id, name, goal, assigned_agent, depends_on, inputs, outputs, acceptance。新自编排优先传 spec；不提供时不会补造固定节点流程",
             "items": {"type": "object"},
         },
     }, ["goal"]),
@@ -460,7 +463,7 @@ TOOL_SPECS = [
     }, ["action"]),
     _schema("platform", "按项目预览、保存、运行或查询工作流，查询任务和执行者，或打开右侧面板。人工核查由用户完成。", {
         "project": {"type": "string"},
-        "action": {"type": "string", "description": "平台动作名，如 workflow.generate, workflow.create, workflow.run, workflow.status, ui.panel"},
+        "action": {"type": "string", "description": "平台动作名：workflow.schema 读取当前项目能力快照；workflow.generate 预览；workflow.create 保存；workflow.run 启动；workflow.status 查状态；ui.panel 打开面板。创建即写入，confirm 不是用户授权"},
         "args": {"type": "object", "description": "动作参数对象"},
         "confirm": {"type": "boolean", "description": "写操作确认标志，默认 true"},
     }, ["action"]),

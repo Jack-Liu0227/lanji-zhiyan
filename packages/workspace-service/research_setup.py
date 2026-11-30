@@ -100,6 +100,8 @@ def configure(db, args, *, project_id='', actor_id='builtin-steward', default_mo
     """Same plan/key resumes setup; never recreate a queued or completed run."""
     import workflow
     with _lock:
+        if 'spec' in args or 'orchestration' in args:
+            return _configure_spec(db, args, project_id=project_id, actor_id=actor_id, origin_chat_id=origin_chat_id)
         idea = str(args.get('idea') or '').strip()
         if not idea or len(idea) > 20000: raise ValueError('研究目标须为 1 至 20000 字符')
         if 'auto_start_graph' in args and not isinstance(args['auto_start_graph'], bool): raise ValueError('auto_start_graph 必须是布尔值')
@@ -291,6 +293,91 @@ def configure(db, args, *, project_id='', actor_id='builtin-steward', default_mo
             raise
 
 
+def _configure_spec(db, args, *, project_id, actor_id, origin_chat_id):
+    """Configure an explicit proposal without applying a legacy research preset."""
+    import evoflow_sdk
+    import workflow
+    import workflow_execution
+    import workflow_tasks
+
+    spec = args['spec'] if 'spec' in args else args['orchestration']
+    unsupported = [key for key in ('experts', 'skills', 'workflow', 'graph_type', 'fully_automatic')
+                   if args.get(key) not in (None, False, [], {}, '')]
+    if unsupported:
+        return {'ok': True, 'status': 'unresolved', 'unresolved': [{
+            'code': 'unsupported_setup_options',
+            'message': '显式规格复用现有项目绑定，不能同时执行旧模板装配选项：' + '、'.join(unsupported)}]}
+    if not project_id:
+        return {'ok': True, 'status': 'unresolved', 'unresolved': [{
+            'code': 'missing_project', 'message': '请先创建项目并配置真实执行者绑定，再保存显式自编排规格。'}]}
+    project_notes.project_root(db, project_id, writable=True)
+    _permit(db, actor_id, 'project_create_from_idea')
+    _permit(db, actor_id, 'workflow_create')
+    start = args.get('auto_start_graph', True)
+    managed = args.get('managed_artifacts', True)
+    review_mode = str(args.get('review_mode') or '')
+    if type(start) is not bool or type(managed) is not bool:
+        raise ValueError('auto_start_graph 和 managed_artifacts 必须是布尔值')
+    if review_mode and review_mode not in project_bindings.WORKFLOW_REVIEW_MODES:
+        raise ValueError('review_mode 必须是 human_review 或 auto')
+    if start:
+        _permit(db, actor_id, 'workflow_start')
+    preview_args = {'spec': spec, 'auto_start': False}
+    if args.get('workflow_name'):
+        preview_args['name'] = args['workflow_name']
+    preview = evoflow_sdk.evoflow_plan(db, project_id, preview_args)
+    if preview['status'] == 'unresolved':
+        return preview
+    plan = {**args, 'project': project_id}
+    plan.pop('request_key', None)
+    digest = hashlib.sha256(json.dumps(plan, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    key = str(args.get('request_key') or 'spec:' + digest)
+    if len(key) > 200:
+        raise ValueError('request_key 过长')
+    row = db.db.execute('SELECT * FROM research_setups WHERE request_key=?', (key,)).fetchone()
+    if row and (row['plan_hash'] != digest or row['project_id'] != project_id):
+        raise ValueError('request_key 已用于不同配置或项目')
+    result = json.loads(row['result']) if row else {
+        'project_id': project_id, 'title': db.summary(project_id)['task']['title'],
+        'base_dir': str(db.base_dir(project_id)), 'experts': [], 'skills': [], 'plan_source': 'orchestration_proposal'}
+    if row and row['status'] == 'configured':
+        return _public(db, result, reused=True)
+    active = workflow_execution.active(db, project_id)
+    if active and active['id'] != result.get('run_id'):
+        raise ValueError('项目已有活动工作流，请先完成或停止再装配')
+
+    def save(status='configuring', error=''):
+        stamp = workflow.now()
+        db.db.execute('INSERT INTO research_setups VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(request_key) DO UPDATE SET '
+                      'result=excluded.result,status=excluded.status,error=excluded.error,updated_at=excluded.updated_at',
+                      (key, project_id, digest, json.dumps(result, ensure_ascii=False), status, error, stamp, stamp))
+        db.db.commit()
+
+    save()
+    try:
+        if not result.get('layout_id'):
+            configured = evoflow_sdk.evoflow_plan(db, project_id, preview_args, save=True)
+            result['layout_id'] = configured['layout']['id']
+            save()
+        if start and not result.get('run_id'):
+            run = workflow_tasks.prepare(db, project_id, preview['plan']['goal'], key, result['layout_id'],
+                                         inputs=args.get('inputs'), managed_artifacts=managed, review_mode=review_mode)
+            run['settings']['research_setup'] = True
+            run['settings']['research_setup_chat_id'] = origin_chat_id
+            workflow_tasks._save(db, run)
+            result['run_id'] = run['id']
+            save()
+        if start:
+            run = workflow_execution.detail(db, result['run_id'])
+            if run['status'] == 'queued' and args.get('_kick', True) is not False:
+                workflow_execution.kick(db.path, run['id'])
+        save('configured')
+        return _public(db, result)
+    except Exception as exc:
+        save('failed', str(exc))
+        raise
+
+
 def _grant(db, project_id, kind, target_id):
     previous = next((binding for binding in project_bindings.list_bindings(db, project_id) if binding['kind'] == kind and binding['target_id'] == target_id), None)
     if previous:
@@ -305,4 +392,5 @@ def _public(db, result, reused=False):
     return {**result, 'ok': True, 'reused': reused, 'status': run['status'] if run else 'configured',
             'langgraph_run_id': result.get('run_id'), 'workspace': {'project_id': result['project_id'], 'section': 'workflow'},
             **({'navigation': {'project_id': result['project_id'], 'workflow_run_id': run['id']}} if run else {}),
-            'message': '项目、专家、团队和流程已配置。' + ('研究执行状态：' + run['status'] if run else '尚未启动研究执行。')}
+            'message': ('显式工作流已配置，复用现有项目与执行者。' if result.get('plan_source') == 'orchestration_proposal'
+                        else '项目、专家、团队和流程已配置。') + ('研究执行状态：' + run['status'] if run else '尚未启动研究执行。')}

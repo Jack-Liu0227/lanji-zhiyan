@@ -1125,6 +1125,10 @@ def _tool_impl(name: str, db: "WorkflowDB", task_id: str, args: dict[str, Any], 
             import workflow_node_workbench
             import task_tools
             workflow_layout.ensure_schema(db)
+            if "spec" in args or "orchestration" in args:
+                import evoflow_sdk
+                return evoflow_sdk.evoflow_plan(db, project_id, args, save=True)
+            definition = None
             steps = [str(s) for s in (args.get("steps") or [])]
             if "nodes" in args and isinstance(args["nodes"], list):
                 norm_nodes = []
@@ -1510,8 +1514,28 @@ def _tool_impl(name: str, db: "WorkflowDB", task_id: str, args: dict[str, Any], 
                          str(args.get("note") or ""))
     if name == "draft_write":
         return stage_write(db, task_id, args.get("title", ""), args.get("section", "引言"))
+    if name in ('draft_review', 'format_convert'):
+        import project_tasks
+        context = getattr(db, 'project_task_context', None)
+        if context and context.parent_task_id:
+            current_task = project_tasks.get(db, context.parent_task_id, project_id=task_id)
+            if current_task.get('output_contract', {}).get('orchestration') and args.get('source_artifact') is None:
+                raise ValueError('显式自编排节点必须指定已接受交付的 source_artifact，不能猜稿或拼接笔记')
     if name == "draft_review":
         draft = args.get("draft")
+        explicit_artifact = args.get("source_artifact") is not None
+        if explicit_artifact:
+            from artifact_references import resolve
+            task_context = getattr(db, "project_task_context", None)
+            if not task_context or not task_context.parent_task_id:
+                raise ValueError("source_artifact 只能在有明确父任务的工作流节点中使用")
+            task = project_tasks.get(db, str(task_context.parent_task_id), project_id=task_id)
+            source_ref = resolve(db, task_id, args["source_artifact"], consumer_task=task)
+            draft = source_ref["content"]
+            if draft is None:
+                raise ValueError("此类型产物不能作为文本审查源")
+            if not str(draft).strip():
+                raise ValueError("指定的已交付产物为空，拒绝回退到其他稿件")
         if not draft:
             source = _accepted_workflow_manuscript(db, task_id, "write")
             asset_service.require_path_context(db, task_id, source or doc_path(db, task_id, 'write'))
@@ -1536,6 +1560,15 @@ def _tool_impl(name: str, db: "WorkflowDB", task_id: str, args: dict[str, Any], 
         text = source.read_text(encoding="utf-8") if source.is_file() else ""
         return en_run(db, task_id, text, style=str(args.get("style") or "formal"))
     if name == "format_convert":
+        explicit_artifact = args.get("source_artifact") is not None
+        if explicit_artifact:
+            from artifact_references import resolve
+            task_context = getattr(db, "project_task_context", None)
+            if not task_context or not task_context.parent_task_id:
+                raise ValueError("source_artifact 只能在有明确父任务的工作流节点中使用")
+            task = project_tasks.get(db, str(task_context.parent_task_id), project_id=task_id)
+            source_ref = resolve(db, task_id, args["source_artifact"], consumer_task=task)
+            args = {**args, "source": source_ref["path"], "markdown": source_ref["content"]}
         fmt = (args.get("format") or "docx").lower()
         requested = str(args.get("source") or "")
         if fmt == 'tex':

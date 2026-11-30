@@ -293,21 +293,47 @@ def steward_context(db, assistant_id: str, project_dir: str = "") -> str:
     return "\n\n[Active skill: research-steward]\n" + item["content"]
 
 
-def install_steward_skill(project_dir: str | Path) -> None:
-    """Seed new projects from the maintained skill; preserve existing user edits."""
-    root = Path(project_dir).resolve()
-    source = paths.APP / ".agents" / "skills" / "research-steward"
-    target = root / ".agents" / "skills" / "research-steward"
-    if not target.resolve().is_relative_to(root):
+def _check_seed_path(path: Path, root: Path) -> None:
+    """Reject redirected seed paths, including dangling links and linked parents."""
+    if not path.resolve().is_relative_to(root):
         raise ValueError("项目 Skill 路径越过项目文件夹")
-    for relative in ("SKILL.md", "references/actions.md", "references/zotero.md"):
-        dest = target / relative
-        if not dest.resolve().is_relative_to(root):
-            raise ValueError("项目 Skill 路径越过项目文件夹")
-        if (source / relative).is_file() and not dest.exists():
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with dest.open("x", encoding="utf-8") as stream:
-                stream.write((source / relative).read_text(encoding="utf-8"))
+    for part in (path, *path.parents):
+        if part == root:
+            break
+        if part.is_symlink() or getattr(part, "is_junction", lambda: False)():
+            raise ValueError("Skill 资源路径不能使用链接")
+
+
+def install_steward_skill(project_dir: str | Path) -> None:
+    """Seed bundled skill resources once, without replacing any existing files."""
+    root = Path(project_dir).resolve()
+    app = paths.APP.resolve()
+    resources = []
+    for skill in ("research-steward", "workflow-orchestration"):
+        source = app / ".agents" / "skills" / skill
+        target = root / ".agents" / "skills" / skill
+        _check_seed_path(source, app)
+        _check_seed_path(target, root)
+        for origin in sorted(source.rglob("*")):
+            _check_seed_path(origin, app)
+            if not origin.is_file():
+                continue
+            dest = target / origin.relative_to(source)
+            _check_seed_path(dest, root)
+            resources.append((origin, dest))
+    for origin, dest in resources:
+        if dest.exists():
+            continue
+        content = origin.read_bytes()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        _check_seed_path(dest, root)
+        try:
+            with dest.open("xb") as stream:
+                stream.write(content)
+        except FileExistsError:
+            # A user or another initializer created it after our existence check.
+            # Never truncate that file, even on repeated or concurrent seeding.
+            continue
 
 
 def _protect(data: dict) -> str:

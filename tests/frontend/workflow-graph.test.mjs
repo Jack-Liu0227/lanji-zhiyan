@@ -35,6 +35,10 @@ const { render, computeHierarchicalStepNumbers } = layoutHost.WorkflowGraph;
 const { chainOrder } = graphHost.ProjectWorkflowGraph;
 const assert = (ok, label) => { if (!ok) { console.error("FAIL " + label); process.exitCode = 1; } else console.log("ok   " + label); };
 
+const reviewCode = readFileSync(new URL('views/workflow-review.js', web), 'utf8');
+assert(reviewCode.includes("const doneCount=tasks.filter(t=>t.status==='delivered').length"), '交付计数只包含已接受交付的节点');
+assert(!reviewCode.includes("st==='delivered'||st==='succeeded'"), '执行成功不伪装为交付徽标');
+
 const terminal = render({selected_node:'delivered',nodes:[
   {id:'delivered',label:'Accepted output',status:'delivered',progress_label:'0%',level:0},
   {id:'failed',label:'Failed branch',status:'failed',progress_label:'0%',summary_text:'MODEL_TIMEOUT',level:1},

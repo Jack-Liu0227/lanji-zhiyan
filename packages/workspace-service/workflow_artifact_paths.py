@@ -74,6 +74,7 @@ def bind_managed_paths(layout: dict, *, run_segment: str) -> dict:
     nonterminals = {edge["source"] for edge in result.get("edges", [])}
     targets = {}
     node_names = set()
+    mappings = {}
     for node in result["nodes"]:
         node_id = node["id"]
         node_key = _path_key(node_id)
@@ -103,9 +104,16 @@ def bind_managed_paths(layout: dict, *, run_segment: str) -> dict:
                     raise ValueError(f"产物路径冲突：{owner} 与 {node_id}/{relative}")
             targets[key] = f"{node_id}/{relative}"
             mapping[relative] = target
+        mappings[node_id] = mapping
         if not declared:
             continue
         contract["required_files"] = [mapping[path] for path in declared]
+        for binding in contract.get("artifact_bindings", []):
+            for field in ("relative", "path"):
+                if binding.get(field) in mapping:
+                    binding[field] = mapping[binding[field]]
+            if binding.get("file_rules"):
+                binding["file_rules"] = {mapping[path]: rule for path, rule in binding["file_rules"].items()}
         if "file_rules" in contract:
             rules = contract["file_rules"]
             if not isinstance(rules, dict) or any(path not in mapping for path in rules):
@@ -117,4 +125,19 @@ def bind_managed_paths(layout: dict, *, run_segment: str) -> dict:
         for field in ("prompt", "goal"):
             if node.get(field):
                 node[field] = _rewrite_prompt(node[field], mapping)
+    for node in result["nodes"]:
+        for consumer in (node.get("output_contract") or {}).get("artifact_consumers", []):
+            mapping = mappings.get(consumer.get("producer_node_id"), {})
+            for field in ("path", "relative"):
+                if consumer.get(field) in mapping:
+                    consumer[field] = mapping[consumer[field]]
+    for edge in result.get("edges", []):
+        source = next(node for node in result["nodes"] if node["id"] == edge["source"])
+        mapping = mappings.get(edge["source"], {})
+        wanted = mapping.get(edge.get("artifact"))
+        # Only explicit artifact contracts change edge paths; legacy basename
+        # handoffs retain their existing matching behavior.
+        if wanted and any(binding["relative"] == wanted for binding in
+                          (source.get("output_contract") or {}).get("artifact_bindings", [])):
+            edge["artifact"] = wanted
     return result

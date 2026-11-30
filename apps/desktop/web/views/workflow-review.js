@@ -74,7 +74,7 @@ const WorkflowReview=(()=>{
         if(signature===lastSignature){if(tasks.length&&tasks.every(task=>['delivered','cancelled'].includes(task.status)))clearInterval(timer);return;}
         if(lastSignature&&(host.matches(':hover')||host.contains(document.activeElement))){pendingSignature=signature;return;}
         pendingSignature='';
-        const doneCount=tasks.filter(t=>['delivered','succeeded'].includes(t.status)).length;
+        const doneCount=tasks.filter(t=>t.status==='delivered').length;
         const runningCount=tasks.filter(t=>['running','queued'].includes(t.status)).length;
         const pct=tasks.length?Math.round((doneCount/tasks.length)*100):0;
         const wfName=run?.layout?.name?`${run.layout.name} · `:'';
@@ -97,10 +97,10 @@ const WorkflowReview=(()=>{
 
         const renderChip = ({ task, info }) => {
           const st = task.status || 'ready';
-          const dot = st==='delivered'||st==='succeeded'?'●':st==='awaiting_review'?'🟠':st==='running'?'◐':st==='failed'||st==='blocked'?'✖':'○';
+          const dot = st==='delivered'?'●':st==='awaiting_review'?'🟠':st==='running'?'◐':st==='failed'||st==='blocked'?'✖':'○';
           const label = info.formattedTitle;
           const available = WorkflowNodeWorkbench.eligible(task);
-          const badgeText = st==='delivered'||st==='succeeded'?'1/1':st==='awaiting_review'?'待审':st==='running'?'运行中':'0/1';
+          const badgeText = st==='delivered'?'1/1':st==='awaiting_review'?'待审':st==='running'?'运行中':'0/1';
           return `<span class="wr-stage-group is-${h(st)}">`+
             `<button type="button" class="wr-stage-chip is-${h(st)}" data-wr-task="${h(task.id)}" title="${h(label)} · ${h(statusLabels[st]||st)}"><span class="wr-dot">${dot}</span><span>${h(label)}</span></button>`+
             (available?`<button type="button" class="wr-stage-badge is-${h(st)}" data-wr-result="${h(task.id)}" title="${h(label)} · 查看并编辑产物">${badgeText}</button>`:`<small class="wr-stage-badge is-${h(st)}">${badgeText}</small>`)+

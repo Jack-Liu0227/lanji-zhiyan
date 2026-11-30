@@ -685,7 +685,12 @@ def _snapshot_inputs(db, task, run_id):
                     rel = Path(file["original_path"]).resolve().relative_to(root).as_posix()
                 except ValueError:
                     rel = ""
-            if rel == wanted or file.get("name") == wanted or (rel and rel.endswith("/" + wanted)):
+            if binding.get("artifact_id"):
+                if (rel == wanted and file.get("artifact_id") == binding["artifact_id"] and
+                        file.get("producer_node_id") == binding.get("source") and
+                        file.get("schema_version") == binding.get("schema_version")):
+                    matches.append(file)
+            elif rel == wanted or file.get("name") == wanted or (rel and rel.endswith("/" + wanted)):
                 matches.append(file)
         if len(matches) != 1:
             raise ValueError(f"上游节点 {binding['source']} 必须交付唯一的文件：{binding['artifact']}")
@@ -694,7 +699,10 @@ def _snapshot_inputs(db, task, run_id):
         digest = output.get("content_hash") or output.get("sha256")
         if not digest or not path.is_relative_to(root) or not path.is_file() or _hash(path) != digest:
             raise ValueError(f"交接文件已变化或不可读取：{binding['artifact']}")
-        handoffs.append({**binding, "delivery_id": upstream["delivery_id"], "path": str(path), "content_hash": digest})
+        if binding.get("artifact_id") and output.get("delivery_id") not in (None, "", upstream["delivery_id"]):
+            raise ValueError("产物交接的交付版本与已接受版本不一致")
+        handoffs.append({**binding, "delivery_id": upstream["delivery_id"],
+                         "task_run_id": output.get("task_run_id", ""), "path": str(path), "content_hash": digest})
     rejected = db.db.execute("SELECT feedback FROM project_task_deliveries WHERE task_id=? AND decision='rejected' ORDER BY rowid DESC LIMIT 1", (task["id"],)).fetchone()
     children = []
     for child in get(db, task["id"])["children"]:
@@ -1038,7 +1046,8 @@ def _validate_contract(contract, output):
             raise ValueError("任务缺少约定文件：" + str(relative))
         path = Path(files[relative].get("path") or "")
         rule = (contract.get('file_rules') or {}).get(str(relative), {})
-        if path.suffix.lower() not in {".csv", ".json"} and not rule:
+        bindings = [item for item in contract.get('artifact_bindings', []) if item['relative'] == relative]
+        if path.suffix.lower() not in {".csv", ".json"} and not rule and not bindings:
             continue
         try:
             file_text = path.read_text(encoding="utf-8-sig")
@@ -1046,7 +1055,13 @@ def _validate_contract(contract, output):
             raise ValueError("约定产物无法按 UTF-8 读取：" + str(relative)) from exc
         from project_artifacts import validate_text
         validate_text(str(relative), file_text)
-        artifact_quality.validate(str(relative), file_text, rule)
+        rules = {}
+        for item in contract.get('artifact_bindings', []):
+            if item['relative'] == relative:
+                rules.update(item.get('file_rules', {}).get(relative, {}))
+        rules.update(rule)
+        import artifact_validation
+        artifact_validation.validate(str(relative), file_text, rules, bindings)
     schema = contract.get("json_schema") or contract.get("schema")
     if contract.get("format") == "json" or contract.get("json") or schema:
         try:

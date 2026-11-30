@@ -274,9 +274,14 @@ def write(db, project_id: str, args: dict) -> dict:
     if contract.get("requires_evidence"):
         content = _attach_task_evidence(db, task_id, project_id, relative, content)
     validate_text(relative, content)
-    import artifact_quality
-    artifact_quality.validate_rules(contract)
-    artifact_quality.validate(relative, content, (contract.get('file_rules') or {}).get(relative, {}))
+    rules = {}
+    for item in contract.get('artifact_bindings', []):
+        if item['relative'] == relative:
+            rules.update(item.get('file_rules', {}).get(relative, {}))
+    rules.update((contract.get('file_rules') or {}).get(relative, {}))
+    import artifact_validation
+    artifact_validation.validate(relative, content, rules,
+                                 [item for item in contract.get('artifact_bindings', []) if item['relative'] == relative])
     expected = args.get("expected_hash")
     if expected in (None, "") and target.is_file():
         existing_row = db.db.execute("SELECT * FROM assets WHERE canonical_uri=?", (str(target),)).fetchone()

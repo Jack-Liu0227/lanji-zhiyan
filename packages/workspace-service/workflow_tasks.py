@@ -225,6 +225,34 @@ def compile_run(db, run):
         return run
     project_id, layout = run["project_id"], run["layout"]
     layout = {**layout, **workflow_layout.validate_definition(layout)}
+    # Consumer metadata is derived from frozen producers and edges, not stage names.
+    nodes = []
+    for original in layout['nodes']:
+        node = dict(original)
+        contract = dict(node.get('output_contract') or {})
+        contract.pop('artifact_consumers', None)
+        node['output_contract'] = contract
+        nodes.append(node)
+    for node in nodes:
+        incoming = []
+        for edge in layout['edges']:
+            if edge['target'] != node['id']:
+                continue
+            source = next((item for item in nodes if item['id'] == edge['source']), {})
+            for binding in (source.get('output_contract') or {}).get('artifact_bindings', []):
+                if edge.get('artifact') and binding['relative'] == edge['artifact']:
+                    consumer = next((item for item in binding.get('consumers', [])
+                                     if item['node_id'] == node['id']), None)
+                    if node['output_contract'].get('orchestration') and consumer is None:
+                        raise ValueError('显式产物交接缺少消费者声明：' + binding['artifact_id'])
+                    port = (consumer or {}).get('port', '')
+                    incoming.append({'artifact_id': binding['artifact_id'], 'producer_node_id': edge['source'],
+                                     'path': binding['relative'], 'schema_version': binding['schema_version'],
+                                     'artifact_type': binding['artifact_type'], 'media_type': binding['media_type'],
+                                     'port': port})
+        if incoming:
+            node['output_contract']['artifact_consumers'] = incoming
+    layout = {**layout, 'nodes': nodes}
     managed = run["settings"].get("managed_artifacts")
     if managed:
         from workflow_artifact_paths import bind_managed_paths
@@ -276,6 +304,11 @@ def compile_run(db, run):
         incoming = [e for e in layout["edges"] if e["target"] == nid and e["source"] in mapping]
         deps = [mapping[e["source"]] for e in incoming]
         handoffs = [{**e, "task_id": mapping[e["source"]]} for e in incoming if e.get("artifact")]
+        for handoff in handoffs:
+            declared = next((item for item in node['output_contract'].get('artifact_consumers', [])
+                             if item['producer_node_id'] == handoff['source'] and item['path'] == handoff['artifact']), None)
+            if declared:
+                handoff.update(declared)
         inputs = list(run["settings"].get("task_inputs") or [])
         source = run["settings"].get("file_input")
         if source:

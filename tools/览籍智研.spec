@@ -22,6 +22,7 @@ a = Analysis(
         (os.path.join(_ROOT, 'apps', 'desktop', 'web'), 'web'),
         (os.path.join(_ROOT, 'VERSION'), '.'),
         (os.path.join(_ROOT, '.agents', 'skills', 'research-steward'), '.agents/skills/research-steward'),
+        (os.path.join(_ROOT, '.agents', 'skills', 'workflow-orchestration'), '.agents/skills/workflow-orchestration'),
         (os.path.join(_ROOT, '.agents', 'skills', 'scheduled-research'), '.agents/skills/scheduled-research'),
         (os.path.join(_ROOT, 'tools', 'home'), 'tools/home'),
         (os.path.join(_ROOT, 'tools', 'build', 'icon.ico'), 'build'),

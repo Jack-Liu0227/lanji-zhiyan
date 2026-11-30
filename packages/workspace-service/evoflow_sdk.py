@@ -544,18 +544,27 @@ def evoflow_plan(db: Any, project_id: str, args: dict[str, Any], *, save: bool =
     goal = str(args.get("goal") or args.get("description") or args.get("name") or "EvoFlow 串并混合工作流").strip()
     name = str(args.get("name") or args.get("title") or goal[:32] or "EvoFlow 自动编排工作流").strip()
 
-    # 优先支持自定义工作流调用 (通过 template_id / layout_id / appId / workflow_name 或从 goal 识别)
+    # A submitted spec, including an empty/invalid one, never selects a template.
+    has_spec = "spec" in args or "orchestration" in args
     custom_wf = None
     template_req = str(args.get("template_id") or args.get("layout_id") or args.get("appId") or args.get("workflow_name") or "").strip()
-    if template_req:
+    if template_req and not has_spec:
         custom_wf = _find_custom_workflow(db, project_id, template_req)
-    elif not args.get("steps") and not args.get("nodes"):
-        if any(k in goal.lower() for k in ("综述", "文献", "调研", "review", "survey", "协同", "六节点")):
-            custom_wf = _find_custom_workflow(db, project_id, goal)
 
     save_as_template = args.get("save_as_template") is True or args.get("save_template") is True
-
-    if custom_wf:
+    if has_spec:
+        spec = args["spec"] if "spec" in args else args["orchestration"]
+        import workflow_orchestration
+        compiled = workflow_orchestration.compile_proposal(spec, db=db, project_id=project_id)
+        if compiled["unresolved"]:
+            return {"ok": True, "status": "unresolved", "sdk": "evoflow", "project_id": project_id,
+                    "layout": compiled, "plan": compiled, "plan_source": "orchestration_proposal",
+                    "unresolved": compiled["unresolved"]}
+        name = str(args.get("name") or args.get("title") or compiled["name"]).strip()
+        goal = str(args.get("goal") or args.get("description") or compiled["description"]).strip()
+        definition = {key: compiled[key] for key in ("nodes", "edges", "order")}
+        plan_source = "orchestration_proposal"
+    elif custom_wf:
         name = str(args.get("name") or custom_wf.get("name") or name).strip()
         user_goal = str(args.get("goal") or "").strip()
         goal = user_goal or custom_wf.get("description") or goal
@@ -567,16 +576,23 @@ def evoflow_plan(db: Any, project_id: str, args: dict[str, Any], *, save: bool =
         )
         plan_source = "custom_workflow"
     else:
+        if not args.get("steps") and not args.get("nodes"):
+            raise ValueError("自编排预览需要读取 workflow-orchestration Skill 后提交 spec；旧示例模板只能通过显式 template_id 调用")
         definition = compile_plan_to_dag(
             goal=goal,
             steps=args.get("steps"),
             nodes=args.get("nodes"),
             edges=args.get("edges"),
         )
-        plan_source = "steps" if args.get("steps") or args.get("nodes") else "example_template"
+        plan_source = "explicit_dag"
 
     auto_start = args.get("auto_start") is True
     layout = {"name": name, "description": goal, **definition}
+
+    if save or auto_start or save_as_template:
+        context = getattr(db, "project_task_context", None)
+        if context and context.parent_task_id:
+            raise PermissionError("节点任务不能自行保存或启动其他工作流")
 
     # 如果要求另存为全局模板，写入 workflow_layouts 表
     saved_template_id = (custom_wf or {}).get("id")
@@ -635,6 +651,13 @@ def evoflow_plan(db: Any, project_id: str, args: dict[str, Any], *, save: bool =
                           "dock_tab": "workflow", "open_right_stage": True}
             result.update(wf_res, navigation=navigation)
     return result
+
+
+def evoflow_snapshot(db: Any, project_id: str, assistant_id: str = "") -> dict[str, Any]:
+    """Expose current project capabilities through the existing platform bus."""
+    workflow_layout._project(db, project_id)
+    import workflow_orchestration
+    return workflow_orchestration.snapshot(db, project_id, assistant_id=assistant_id)
 
 
 def _get_run(db: Any, project_id: str, run_id: str = "") -> dict[str, Any] | None:
@@ -817,7 +840,10 @@ def platform_call(db: Any, project_id: str, action: str, args: dict[str, Any] | 
         layout = workflow_layout._layout(db, app_id) if app_id else (workflow_layout.state(db, project_id).get("layout") if project_id else None)
         return {"ok": True, "action": act, "result": {"layout": layout}}
     if act == "workflow.schema":
-        return {"ok": True, "action": act, "result": {"stages": list(STAGES), "roles": list(ROLE_STAGE_MAP.keys())}}
+        result = {"stages": list(STAGES), "roles": list(ROLE_STAGE_MAP.keys())}
+        if project_id:
+            result["capability_snapshot"] = evoflow_snapshot(db, project_id, str(args.get("assistant_id") or ""))
+        return {"ok": True, "action": act, "result": result}
     if act in ("workflow.generate", "workflow.create"):
         res = evoflow_plan(db, project_id, args, save=act == "workflow.create")
         return {"ok": True, "action": act, "result": res, "navigation": res.get("navigation"), "review_targets": res.get("review_targets")}

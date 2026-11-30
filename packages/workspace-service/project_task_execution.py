@@ -87,10 +87,17 @@ class _RunMonitor:
             self._tick(alive=False)
 
 
-def _accepted_upstream(db, project_id, dependencies):
+def _accepted_upstream(db, project_id, dependencies, snapshot=None):
     root = Path(db.base_dir(project_id)).resolve()
     accepted = []
+    snapshot = snapshot or {}
+    explicit = {}
+    for handoff in snapshot.get('handoffs', []):
+        if handoff.get('artifact_id'):
+            explicit.setdefault(handoff.get('task_id', ''), set()).add(
+                (handoff['artifact_id'], handoff.get('source', ''), handoff.get('artifact', '')))
     for dependency in dependencies or []:
+        allowed_artifacts = explicit.get(dependency.get('task_id', ''))
         source = db.db.execute('SELECT workflow_run_id,workflow_node_id FROM project_tasks WHERE id=? AND project_id=?',
                                (dependency.get('task_id', ''), project_id)).fetchone()
         files = sorted(dependency.get('outputs') or [], key=lambda item: (
@@ -98,7 +105,16 @@ def _accepted_upstream(db, project_id, dependencies):
             (item.get('name') or Path(item.get('path', '')).name) not in ('result.md', 'reviewed-result.json'),
             item.get('name') or ''))
         outputs = []
+        orchestrated = bool((snapshot.get('execution_context') or {}).get('node_config', {}).get(
+            'output_contract', {}).get('orchestration'))
+        if orchestrated and not allowed_artifacts:
+            continue
         for item in files:
+            if allowed_artifacts and not any(
+                    item.get('artifact_id') == artifact_id and item.get('producer_node_id') == producer_id and
+                    item.get('relative') == relative
+                    for artifact_id, producer_id, relative in allowed_artifacts):
+                continue
             path = Path(item.get('path', '')).resolve()
             from project_artifacts import TEXT_SUFFIXES
             if path.suffix.lower() not in TEXT_SUFFIXES:
@@ -108,8 +124,11 @@ def _accepted_upstream(db, project_id, dependencies):
             if tasks._hash(path) != item.get('content_hash', item.get('sha256')):
                 raise ValueError('Accepted upstream output changed; review the upstream node again')
             content = path.read_text(encoding='utf-8-sig')
-            outputs.append({'name': item.get('name') or path.name,
+            outputs.append({**{key: item[key] for key in ('artifact_id', 'producer_node_id', 'schema_version',
+                                                          'media_type', 'visibility', 'task_run_id', 'relative') if key in item},
+                            'delivery_id': dependency.get('delivery_id', ''),
                             'revision_source': item.get('revision_source', ''),
+                            'name': item.get('name') or path.name,
                             'content_hash': item.get('content_hash') or item.get('sha256'),
                             'total_chars': len(content),
                             'read_with': {'tool': 'workflow_context_read', 'run_id': source['workflow_run_id'],
@@ -119,7 +138,8 @@ def _accepted_upstream(db, project_id, dependencies):
                             'content': content})
         if outputs:
             accepted.append({'task_id': dependency.get('task_id', ''),
-                             'delivery_id': dependency.get('delivery_id', ''), 'outputs': outputs})
+                             'delivery_id': dependency.get('delivery_id', ''),
+                             'task_run_id': dependency.get('task_run_id', ''), 'outputs': outputs})
     return accepted
 
 
@@ -393,6 +413,23 @@ def _outputs(db, task, run, out, capture, *, folder=None, candidate_sources_cont
     if stale:
         raise ValueError("约定产物不是当前尝试保存的版本：" + "、".join(stale))
     files = [_freeze_file(db, task, run, path, folder, index) for index, path in enumerate(dict.fromkeys(paths))]
+    layout = (task.get('metadata') or {}).get('layout_snapshot') or {}
+    node_id = str(task.get('workflow_node_id') or '')
+    node = next((item for item in layout.get('nodes', []) if item.get('id') == node_id), {})
+    bindings = (node.get('output_contract') or {}).get('artifact_bindings', [])
+    for frozen in files:
+        match = next((item for item in bindings if item.get('relative') == frozen.get('relative')), None)
+        if match:
+            frozen.update({key: match[key] for key in ('artifact_id', 'schema_version', 'media_type',
+                                                         'artifact_type', 'visibility') if key in match})
+            frozen.update(workflow_run_id=task.get('workflow_run_id', ''), producer_node_id=node_id,
+                          task_run_id=run['id'])
+            metadata = {'project_task_id': task['id'], 'task_run_id': run['id'],
+                        'workflow_run_id': task.get('workflow_run_id', ''), 'workflow_node_id': node_id,
+                        'artifact_id': match['artifact_id'], 'schema_version': match.get('schema_version', 1),
+                        'media_type': match.get('media_type', ''), 'visibility': match.get('visibility', 'supporting')}
+            asset_service.register_file(db, frozen['path'], project_id=task['project_id'], kind='task_output',
+                                        source='workflow_artifact', run_id=run['id'], metadata=metadata)
     reply = str(out.get("reply") or "").strip()
     content = (capture or {}).get("content", reply)
     if not capture and task["output_contract"].get("required_files"):
@@ -625,10 +662,11 @@ def execute(db, task_run_id, cancel_check=None):
                        "assistant_id": executor["assistant_id"], "member": member, "skills": skills,
                        "model_id": (model or {}).get("id", ""), "tool_permission": cfg["permission"]}
             context['accepted_upstream'] = _accepted_upstream(
-                db, task['project_id'], run['input_snapshot'].get('dependencies', []))
+                db, task['project_id'], run['input_snapshot'].get('dependencies', []), run['input_snapshot'])
             candidate_sources_content = ''
             candidate_table = ''
-            if task.get('workflow_run_id') and (_requires_output(task, 'methods_metrics.csv') or _candidate_bib_paths(task)):
+            if (task.get('workflow_run_id') and not task['output_contract'].get('orchestration') and
+                    (_requires_output(task, 'methods_metrics.csv') or _candidate_bib_paths(task))):
                 candidate_sources_content = (_frozen_candidate_csv(db, task, run) if _candidate_bib_paths(task)
                                              else _accepted_candidate_csv(context))
                 if not candidate_sources_content:
@@ -683,11 +721,13 @@ def execute(db, task_run_id, cancel_check=None):
                            "不要改存为随机笔记。严禁先写入“校验中/占位/待补充”之类过渡文本占用目标文件，避免触发哈希版本锁；"
                            "若确需更新已写文件，先调 workflow_context_read(section=\"artifacts\") 读取当前 content_hash 后再传 expected_hash。"
                            "目标 CSV 只写标准 RFC4180 CSV 文本且确保每行列数严格一致。"
-                           "ID 与阅读规范：paper_search / paper_abstracts 返回的是检索题录 result_id，不可直接传给 paper_focus；"
-                           "需要全文核查时，先调用 paper_download_batch（或 paper_download）获取已入库 PDF 的 paper_id，再调用 paper_focus / paper_excerpt / paper_evidence_record。"
                            "上游文件内容若在上下文中被截断，必须按 accepted_upstream 中的 read_with（section=\"artifact\", artifact=文件路径）分页读完再引用或汇总；"
-                           "未能取得全文的条目如实记录缺口，严禁编造页码、数据或结论。\n"
+                           "依据实际输入和执行结果完成目标，不得编造数据、来源或结论。\n"
                            + json.dumps(task["output_contract"], ensure_ascii=False))
+                if not task['output_contract'].get('orchestration'):
+                    system += ('\nID 与阅读规范：paper_search / paper_abstracts 返回的是检索题录 result_id，不可直接传给 paper_focus；'
+                               '需要全文核查时，先调用 paper_download_batch（或 paper_download）获取已入库 PDF 的 paper_id。'
+                               '未能取得全文的条目如实记录缺口，严禁编造页码、数据或结论。')
                 if candidate_sources_content and _requires_output(task, 'methods_metrics.csv'):
                     system += ("\nmethods_metrics.csv 必须逐篇对应已验收的 A 节点候选池。citation 列原样使用以下完整题名，"
                                "doi_or_stable_url 列原样使用同一行链接；必须覆盖每个候选，不能填写 result_id、待核占位或其他来源。"

@@ -14,6 +14,7 @@ description: 在览籍智研中按科研目标自动立项，装配专家、团�
 - 以运行时注入的项目 ID 和根目录为准。绑定后，项目数据与生成文件均归属该项目；不得通过其他 project、project_id、task_id、绝对路径、父目录或链接绕过边界。
 - 全局对话可通过 `project_list` 查找项目，再用返回的项目 ID 调用工具，无需用户先手工切换工作区。只有项目名称有歧义且无法从上下文确定时才询问。项目对话始终限定当前项目。
 - 用户给出研究目标并要求自动推进时，使用 `project_create_from_idea`：全局对话省略 project 新建立项；已有项目传真实 project ID。按目标选 research_proposal、literature_study 或 paper_writing，也可给 experts 和 workflow.nodes/edges 自定义 DAG。仅需空项目使用 `project_create`。
+- 创建、改编或组合 DAG 前先读取 `workflow-orchestration`，并按 Skill 使用 `platform(action="workflow.schema")` 发现当前项目真实能力。按规范生成 `spec`，先用 `plan(spec=..., auto_start=false)` 预览；`workflow_create(auto_start=false)` 仍会保存，只有配置经确认后才能调用。四个模板是可组合建议，不是固定节点；不得按领域关键词套用流程。先复用现有专家和绑定，确需新执行者时通过 `project_create_from_idea(workflow=...)` 显式创建。
 - 先从本轮技能目录选择相关且可用的 Skill，读取后拟定目标、角色、节点提示词和产物要求；把实际 Skill ID 传给装配工具的 skills。不要只在回复中说“已应用技能”。自动装配保留原有专家规则、模型与停用设置，不自动提升权限。
 - 装配返回真实 project_id、experts、team_id、layout_id、plan_path 和 run_id。重试沿用原 request_key 与配置，复用已有结果；明确要求另建时换 key。只配置时 auto_start_graph=false。启动后通过 workflow_status 查询实际任务与交付，人工核查点等待用户处理，Full access 按项目已有设置执行。
 - 已启用的专家、团队配置和工作流模板可供所有项目复用。团队跨项目执行时使用调用项目的成员实例、文件、会话和任务，不读取原项目的运行内容。项目中的明确停用和工具限制仍然生效，执行者不能绕过限制。

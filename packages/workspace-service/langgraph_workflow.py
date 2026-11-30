@@ -525,6 +525,8 @@ LANGGRAPH_TOOL_SPECS = [
         "parameters": {"type": "object", "properties": {
             "idea": {"type": "string"}, "project": {"type": "string"}, "title": {"type": "string"},
             "goal": {"type": "string"}, "material_system": {"type": "string"},
+            "spec": {"type": "object", "description": "Skill 生成并已预览的显式自编排规格；要求已有项目与真实执行者绑定，不进入旧 graph_type 模板。"},
+            "inputs": {"type": "array", "items": {"type": "object"}, "description": "本次运行显式输入资料；不是 spec 内尚未支持的输入映射。"},
             "graph_type": {"type": "string", "enum": ["full_research", "research_proposal", "paper_writing", "literature_study"]},
             "request_key": {"type": "string", "description": "重试保留原 key；确需另建项目才换 key"},
             "auto_start_graph": {"type": "boolean", "description": "默认 true；只配置时传 false。执行模式沿用项目设置，不修改权限"},
